@@ -1,4 +1,6 @@
 import asyncio
+import html
+import json
 import os
 import random
 import tempfile
@@ -20,6 +22,8 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
     FSInputFile,
 )
 
@@ -82,6 +86,52 @@ def is_allowed(user_id: int) -> bool:
         return True
 
     return user_id in ALLOWED_USERS
+
+
+def load_slot_skins() -> list[str]:
+    """Зчитує актуальний каталог зі SLOT_SKINS при кожному відкритті."""
+    raw = os.getenv("SLOT_SKINS", "").strip()
+
+    if not raw:
+        return []
+
+    # Основний формат — JSON-масив. Також підтримуємо
+    # назви через кому або з нового рядка.
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if isinstance(parsed, list):
+        values = parsed
+    else:
+        values = raw.replace(";", "\n").replace(",", "\n").splitlines()
+
+    result = []
+    seen = set()
+
+    for value in values:
+        if not isinstance(value, str):
+            continue
+
+        name = value.strip()
+        if name and name not in seen:
+            result.append(name)
+            seen.add(name)
+
+    return result
+
+
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    """Постійне меню з кнопками каталогу та інформації."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🎰 Скіни слотів")],
+            [KeyboardButton(text="ℹ️ Інформація")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 
 # =========================================================
@@ -1098,7 +1148,62 @@ async def cmd_start(message: Message):
         "Можеш накидати одразу кілька відео — "
         "вони утворять одну пачку. "
         "Режим і подовження вибираються один раз "
-        "для всієї пачки. 👇"
+        "для всієї пачки. 👇",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+# =========================================================
+# ГОЛОВНЕ МЕНЮ: КАТАЛОГ СКІНІВ / ІНФОРМАЦІЯ
+# =========================================================
+
+@dp.message(F.text == "🎰 Скіни слотів")
+async def show_slot_skins(message: Message):
+    if not is_allowed(message.from_user.id):
+        await access_denied(message)
+        return
+
+    # Env зчитується щоразу при натисканні кнопки.
+    # Після Railway Redeploy байер побачить оновлений список
+    # без перезапуску Telegram на своєму пристрої.
+    skins = load_slot_skins()
+
+    if skins:
+        skin_list = "\n".join(
+            f"• {html.escape(name)}"
+            for name in skins
+        )
+        text = (
+            "🎰 <b>Готові скіни слотів</b>\n\n"
+            "Список доступних скінів для створення креативів:\n\n"
+            f"{skin_list}\n\n"
+            "<i>Каталог оновлюється. Перевіряй його перед замовленням.</i>"
+        )
+    else:
+        text = (
+            "🎰 <b>Готові скіни слотів</b>\n\n"
+            "Зараз каталог порожній. Заглянь трохи пізніше."
+        )
+
+    await message.answer(
+        text,
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+@dp.message(F.text == "ℹ️ Інформація")
+async def show_information(message: Message):
+    if not is_allowed(message.from_user.id):
+        await access_denied(message)
+        return
+
+    await message.answer(
+        "ℹ️ <b>Інформація про бота</b>\n\n"
+        "🎬 Відео — до 100 МБ\n"
+        "🖼 JPG / PNG / WEBP\n\n"
+        "Можна надсилати кілька відео підряд — "
+        "вони обробляться однією пачкою з однаковими налаштуваннями.",
+        reply_markup=main_menu_keyboard(),
     )
 
 
