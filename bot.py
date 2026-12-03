@@ -63,14 +63,18 @@ def load_id_set(env_name: str) -> set[int]:
 
     result = set()
 
-    for item in raw.split(","):
+    # Розділювачі: новий рядок, кома або крапка з комою.
+    for item in raw.replace(";", "\n").replace(",", "\n").splitlines():
         item = item.strip()
 
         if not item:
             continue
 
+        # Формат: "ID" або "ID:нік" (наприклад 123456789:@vasya).
+        id_part = item.split(":", 1)[0].strip()
+
         try:
-            result.add(int(item))
+            result.add(int(id_part))
         except ValueError:
             print(f"WARNING: invalid {env_name} value: {item}")
 
