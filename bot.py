@@ -16,6 +16,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message,
@@ -1069,7 +1070,90 @@ async def cmd_id(message: Message):
 # ТІЛЬКИ ДЛЯ АДМІНІВ
 # =========================================================
 
+BROADCAST_CAPTION_LIMIT = 1024
+
+
+def extract_broadcast_media(msg: Message) -> tuple[str | None, str | None]:
+    """Повертає (тип, file_id) для фото/відео/гіфки/документа."""
+
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id
+
+    if msg.video:
+        return "video", msg.video.file_id
+
+    # animation перевіряємо ДО document: у гіфок заповнені обидва поля.
+    if msg.animation:
+        return "animation", msg.animation.file_id
+
+    if msg.document:
+        return "document", msg.document.file_id
+
+    return None, None
+
+
+async def send_broadcast_item(
+    chat_id: int,
+    kind: str | None,
+    file_id: str | None,
+    text: str,
+):
+    """Надсилає одному користувачу текст або медіа з підписом.
+
+    Медіа відправляється за file_id — без повторного завантаження,
+    тому розсилка швидка навіть для великих відео.
+    """
+
+    caption = text or None
+
+    if kind == "photo":
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=file_id,
+            caption=caption,
+            parse_mode=None,
+        )
+
+    elif kind == "video":
+        await bot.send_video(
+            chat_id=chat_id,
+            video=file_id,
+            caption=caption,
+            parse_mode=None,
+            supports_streaming=True,
+        )
+
+    elif kind == "animation":
+        await bot.send_animation(
+            chat_id=chat_id,
+            animation=file_id,
+            caption=caption,
+            parse_mode=None,
+        )
+
+    elif kind == "document":
+        await bot.send_document(
+            chat_id=chat_id,
+            document=file_id,
+            caption=caption,
+            parse_mode=None,
+        )
+
+    else:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=None,
+        )
+
+
+# Працює у двох варіантах:
+# 1) текст:       /broadcast Бот оновлено ✅
+# 2) фото/відео:  надсилаєш фото або відео з підписом /broadcast текст
+#    (підпис може бути й порожнім: просто /broadcast)
+# 3) відповідь:   reply на вже надіслане фото/відео командою /broadcast [текст]
 @dp.message(Command("broadcast"))
+@dp.message(F.caption.regexp(r"^/broadcast(@\w+)?(\s|$)"))
 async def cmd_broadcast(message: Message):
 
     uid = message.from_user.id
@@ -1084,18 +1168,49 @@ async def cmd_broadcast(message: Message):
         )
         return
 
-    full_text = message.text or ""
+    # Для текстового повідомлення — message.text, для медіа — caption.
+    full_text = message.text or message.caption or ""
     parts = full_text.split(maxsplit=1)
 
-    if len(parts) < 2 or not parts[1].strip():
+    broadcast_text = (
+        parts[1].strip()
+        if len(parts) > 1
+        else ""
+    )
+
+    # 1) Медіа прикріплене до самого повідомлення з командою.
+    kind, file_id = extract_broadcast_media(message)
+
+    # 2) Команда надіслана reply на повідомлення з медіа.
+    if not kind and message.reply_to_message:
+
+        reply = message.reply_to_message
+
+        kind, file_id = extract_broadcast_media(reply)
+
+        # Якщо текст не вказано — беремо підпис із того повідомлення.
+        if kind and not broadcast_text:
+            broadcast_text = (reply.caption or "").strip()
+
+    if not kind and not broadcast_text:
         await message.answer(
-            "Напиши текст після команди.\n\n"
+            "Напиши текст після команди або додай фото/відео.\n\n"
             "Наприклад:\n"
-            "<code>/broadcast Бот оновлено ✅</code>"
+            "<code>/broadcast Бот оновлено ✅</code>\n\n"
+            "Фото або відео: надішли його з підписом "
+            "<code>/broadcast текст</code>, "
+            "або відповідай командою <code>/broadcast</code> "
+            "на вже надіслане фото/відео."
         )
         return
 
-    broadcast_text = parts[1].strip()
+    if kind and len(broadcast_text) > BROADCAST_CAPTION_LIMIT:
+        await message.answer(
+            "❌ Підпис до фото/відео задовгий.\n\n"
+            f"Довжина: {len(broadcast_text)}\n"
+            f"Максимум: {BROADCAST_CAPTION_LIMIT} символів."
+        )
+        return
 
     success = 0
     failed = 0
@@ -1106,12 +1221,28 @@ async def cmd_broadcast(message: Message):
     )
 
     for user_id in ALLOWED_USERS:
+
         try:
-            await bot.send_message(
-                chat_id=user_id,
-                text=broadcast_text,
-                parse_mode=None,
-            )
+            try:
+                await send_broadcast_item(
+                    user_id,
+                    kind,
+                    file_id,
+                    broadcast_text,
+                )
+
+            except TelegramRetryAfter as e:
+                # Telegram просить трохи зачекати — чекаємо
+                # і пробуємо ще раз цього ж користувача.
+                await asyncio.sleep(e.retry_after + 1)
+
+                await send_broadcast_item(
+                    user_id,
+                    kind,
+                    file_id,
+                    broadcast_text,
+                )
+
             success += 1
 
         except Exception as e:
