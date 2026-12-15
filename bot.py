@@ -1360,12 +1360,16 @@ async def show_information(message: Message):
 # ЗВІТ БАЄРА: КРЕО, ЯКЕ КОНВЕРТИТЬ
 # =========================================================
 # Кнопка в меню -> байєр надсилає ОДНЕ крео (відео/фото) ->
-# за бажанням пише коментар (можна пропустити) -> файл із підписом
-# приходить усім із ADMIN_USERS.
+# витрати ($) -> кількість депозитів -> коментар.
+# Кожен із трьох останніх кроків можна пропустити.
+# Результат приходить усім із ADMIN_USERS.
 
 REPORT_TTL_SECONDS = 600
 
-# Стан кожного байєра: {"stage": "file" | "comment", "ts": ..., ...}
+REPORT_TEXT_STAGES = ("spend", "deposits", "comment")
+
+# Стан кожного байєра:
+# {"stage": "file" | "spend" | "deposits" | "comment", "ts": ..., ...}
 report_states: dict[int, dict] = {}
 
 
@@ -1397,13 +1401,15 @@ def report_cancel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def report_comment_keyboard() -> InlineKeyboardMarkup:
+def report_skip_keyboard(stage: str) -> InlineKeyboardMarkup:
+    # У callback_data зашитий крок, щоб натискання «Пропустити»
+    # на старому повідомленні не пропустило інший крок.
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="⏭ Пропустити",
-                    callback_data="rep|skip",
+                    callback_data=f"rep|skip|{stage}",
                 )
             ],
             [
@@ -1416,12 +1422,109 @@ def report_comment_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+REPORT_STAGE_PROMPTS = {
+    "spend": (
+        "✅ <b>Крео отримано.</b>\n\n"
+        "💰 Скільки витрачено на це крео? "
+        "Напиши суму в $, наприклад: <code>320</code>\n"
+        "Або натисни «Пропустити»."
+    ),
+    "deposits": (
+        "💳 Скільки депозитів (FTD) принесло крео? "
+        "Напиши число, наприклад: <code>41</code>\n"
+        "Або натисни «Пропустити»."
+    ),
+    "comment": (
+        "💬 <b>Коментар</b> — останній пункт.\n"
+        "Додатковий коментар від себе: напиши будь-що, "
+        "що хочеш додати до крео.\n"
+        "Або натисни «Пропустити»."
+    ),
+}
+
+
+async def ask_report_stage(user_id: int, stage: str):
+    """Переводить байєра на наступний крок і надсилає підказку."""
+
+    state = report_states.get(user_id)
+
+    if not state:
+        return
+
+    state["stage"] = stage
+    state["ts"] = time.time()
+
+    await bot.send_message(
+        chat_id=user_id,
+        text=REPORT_STAGE_PROMPTS[stage],
+        reply_markup=report_skip_keyboard(stage),
+    )
+
+
+def parse_report_spend(text: str) -> float | None:
+    """'320', '$320', '320$', '1 200', '320,5' -> число або None."""
+
+    cleaned = (
+        (text or "")
+        .replace("$", "")
+        .replace(" ", "")
+        .replace(",", ".")
+        .strip()
+    )
+
+    if not re.fullmatch(r"\d{1,7}(?:\.\d{1,2})?", cleaned):
+        return None
+
+    return float(cleaned)
+
+
+def parse_report_deposits(text: str) -> int | None:
+    """'41', '41 деп' -> число або None."""
+
+    match = re.fullmatch(
+        r"\s*(\d{1,6})\s*(?:деп\w*|dep\w*|ftd)?\s*",
+        text or "",
+        flags=re.IGNORECASE,
+    )
+
+    return int(match.group(1)) if match else None
+
+
+def format_money(value: float) -> str:
+    if value == int(value):
+        return f"${int(value)}"
+
+    return "$" + f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def build_report_metrics_line(state: dict) -> str:
+    """'💰 $320 · 41 FTD · $7.8/деп' (з тих частин, що є)."""
+
+    spend = state.get("spend")
+    deposits = state.get("deposits")
+
+    parts = []
+
+    if spend is not None:
+        parts.append(format_money(spend))
+
+    if deposits is not None:
+        parts.append(f"{deposits} FTD")
+
+    if spend is not None and deposits:
+        per_dep = spend / deposits
+        digits = 2 if per_dep < 1 else 1
+        parts.append(f"${per_dep:.{digits}f}/деп")
+
+    return "💰 " + " · ".join(parts) if parts else ""
+
+
 async def finish_report(user: User, comment: str) -> bool:
     """Надсилає звіт адмінам і дякує байєру."""
 
     state = report_states.pop(user.id, None)
 
-    if not state or state.get("stage") != "comment":
+    if not state or state.get("stage") not in REPORT_TEXT_STAGES:
         return False
 
     name = (
@@ -1440,6 +1543,11 @@ async def finish_report(user: User, comment: str) -> bool:
         lines.append(
             f"📎 <code>{html.escape(state['file_name'])}</code>"
         )
+
+    metrics_line = build_report_metrics_line(state)
+
+    if metrics_line:
+        lines.append(metrics_line)
 
     if comment:
         lines.append(f"💬 {html.escape(comment)}")
@@ -1513,8 +1621,11 @@ async def report_start(message: Message):
         "📤 <b>Крео, що конвертить</b>\n\n"
         "Надішли <b>одне</b> крео (відео або фото) — "
         "воно піде адміністратору.\n"
-        "Після цього можна буде додати коментар "
-        "(гео, оффер, результат), а можна пропустити.",
+        "Далі бот спитає витрати, кількість депозитів "
+        "і коментар. Кожен крок можна пропустити.\n\n"
+        "💡 Заливай відео з оригінальною назвою — "
+        "в ній прописано гео. Краще надсилати як файл, "
+        "тоді Telegram зберігає назву.",
         reply_markup=report_cancel_keyboard(),
     )
 
@@ -1528,13 +1639,15 @@ async def waiting_report_file(message: Message) -> bool:
     return bool(state and state["stage"] == "file")
 
 
-async def waiting_report_comment(message: Message) -> bool:
+async def waiting_report_text(message: Message) -> bool:
     if not message.from_user:
         return False
 
     state = get_report_state(message.from_user.id)
 
-    return bool(state and state["stage"] == "comment")
+    return bool(
+        state and state["stage"] in REPORT_TEXT_STAGES
+    )
 
 
 # Реєструється ДО on_media, тому під час звіту файл
@@ -1583,35 +1696,74 @@ async def report_got_file(message: Message):
     state = report_states[uid]
 
     state.update(
-        stage="comment",
         kind=kind,
         file_id=file_id,
         file_name=file_name,
-        ts=time.time(),
+        spend=None,
+        deposits=None,
     )
 
-    await message.answer(
-        "✅ <b>Крео отримано.</b>\n\n"
-        "Напиши коментар (гео, оффер, результат) "
-        "або натисни «Пропустити».",
-        reply_markup=report_comment_keyboard(),
-    )
+    await ask_report_stage(uid, "spend")
 
 
-@dp.message(F.text, waiting_report_comment)
-async def report_got_comment(message: Message):
+@dp.message(F.text, waiting_report_text)
+async def report_got_text(message: Message):
 
-    comment = (message.text or "").strip()[:500]
+    uid = message.from_user.id
 
-    await finish_report(message.from_user, comment)
+    state = get_report_state(uid)
+
+    if not state:
+        return
+
+    stage = state["stage"]
+    text = (message.text or "").strip()
+
+    if stage == "spend":
+
+        value = parse_report_spend(text)
+
+        if value is None:
+            await message.answer(
+                "❌ Напиши суму числом, наприклад: "
+                "<code>320</code> або <code>320.5</code>",
+                reply_markup=report_skip_keyboard("spend"),
+            )
+            return
+
+        state["spend"] = value
+        await ask_report_stage(uid, "deposits")
+
+    elif stage == "deposits":
+
+        value = parse_report_deposits(text)
+
+        if value is None:
+            await message.answer(
+                "❌ Напиши кількість депозитів цілим числом, "
+                "наприклад: <code>41</code>",
+                reply_markup=report_skip_keyboard("deposits"),
+            )
+            return
+
+        state["deposits"] = value
+        await ask_report_stage(uid, "comment")
+
+    else:
+
+        await finish_report(message.from_user, text[:500])
 
 
-@dp.callback_query(F.data == "rep|skip")
+@dp.callback_query(F.data.startswith("rep|skip|"))
 async def report_skip(callback: CallbackQuery):
 
-    state = get_report_state(callback.from_user.id)
+    uid = callback.from_user.id
 
-    if not state or state["stage"] != "comment":
+    stage = callback.data.split("|", 2)[2]
+
+    state = get_report_state(uid)
+
+    if not state or state["stage"] != stage:
         await callback.answer(
             "Ця дія вже неактуальна.",
             show_alert=True,
@@ -1627,7 +1779,14 @@ async def report_skip(callback: CallbackQuery):
     except Exception:
         pass
 
-    await finish_report(callback.from_user, "")
+    if stage == "spend":
+        await ask_report_stage(uid, "deposits")
+
+    elif stage == "deposits":
+        await ask_report_stage(uid, "comment")
+
+    else:
+        await finish_report(callback.from_user, "")
 
 
 @dp.callback_query(F.data == "rep|cancel")
