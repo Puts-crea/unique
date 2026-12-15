@@ -3,6 +3,8 @@ import html
 import json
 import os
 import random
+import re
+import time
 import tempfile
 import uuid
 from collections import deque
@@ -26,6 +28,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     FSInputFile,
+    User,
 )
 
 from PIL import Image, ImageOps
@@ -127,11 +130,15 @@ def load_slot_skins() -> list[str]:
     return result
 
 
+REPORT_BUTTON_TEXT = "📤 Крео, що конвертить"
+
+
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
     """Постійне меню з кнопками каталогу та інформації."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="🎰 Скіни слотів")],
+            [KeyboardButton(text=REPORT_BUTTON_TEXT)],
             [KeyboardButton(text="ℹ️ Інформація")],
         ],
         resize_keyboard=True,
@@ -692,6 +699,12 @@ def batch_extension_keyboard() -> InlineKeyboardMarkup:
                     callback_data="batch_ve|60",
                 ),
             ],
+            [
+                InlineKeyboardButton(
+                    text="✏️ Обрати свій",
+                    callback_data="batch_vc|custom",
+                )
+            ],
         ]
     )
 
@@ -1101,6 +1114,7 @@ async def send_broadcast_item(
     kind: str | None,
     file_id: str | None,
     text: str,
+    parse_mode: str | None = None,
 ):
     """Надсилає одному користувачу текст або медіа з підписом.
 
@@ -1115,7 +1129,7 @@ async def send_broadcast_item(
             chat_id=chat_id,
             photo=file_id,
             caption=caption,
-            parse_mode=None,
+            parse_mode=parse_mode,
         )
 
     elif kind == "video":
@@ -1123,7 +1137,7 @@ async def send_broadcast_item(
             chat_id=chat_id,
             video=file_id,
             caption=caption,
-            parse_mode=None,
+            parse_mode=parse_mode,
             supports_streaming=True,
         )
 
@@ -1132,7 +1146,7 @@ async def send_broadcast_item(
             chat_id=chat_id,
             animation=file_id,
             caption=caption,
-            parse_mode=None,
+            parse_mode=parse_mode,
         )
 
     elif kind == "document":
@@ -1140,14 +1154,14 @@ async def send_broadcast_item(
             chat_id=chat_id,
             document=file_id,
             caption=caption,
-            parse_mode=None,
+            parse_mode=parse_mode,
         )
 
     else:
         await bot.send_message(
             chat_id=chat_id,
             text=text,
-            parse_mode=None,
+            parse_mode=parse_mode,
         )
 
 
@@ -1339,6 +1353,508 @@ async def show_information(message: Message):
         "Можна надсилати кілька відео підряд — "
         "вони обробляться однією пачкою з однаковими налаштуваннями.",
         reply_markup=main_menu_keyboard(),
+    )
+
+
+# =========================================================
+# ЗВІТ БАЄРА: КРЕО, ЯКЕ КОНВЕРТИТЬ
+# =========================================================
+# Кнопка в меню -> байєр надсилає ОДНЕ крео (відео/фото) ->
+# за бажанням пише коментар (можна пропустити) -> файл із підписом
+# приходить усім із ADMIN_USERS.
+
+REPORT_TTL_SECONDS = 600
+
+# Стан кожного байєра: {"stage": "file" | "comment", "ts": ..., ...}
+report_states: dict[int, dict] = {}
+
+
+def get_report_state(user_id: int) -> dict | None:
+    state = report_states.get(user_id)
+
+    if not state:
+        return None
+
+    # Якщо байєр забув закінчити — через 10 хвилин стан скидається,
+    # щоб його наступне відео не було сприйняте як звіт.
+    if time.time() - state["ts"] > REPORT_TTL_SECONDS:
+        report_states.pop(user_id, None)
+        return None
+
+    return state
+
+
+def report_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✖️ Скасувати",
+                    callback_data="rep|cancel",
+                )
+            ],
+        ]
+    )
+
+
+def report_comment_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⏭ Пропустити",
+                    callback_data="rep|skip",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✖️ Скасувати",
+                    callback_data="rep|cancel",
+                )
+            ],
+        ]
+    )
+
+
+async def finish_report(user: User, comment: str) -> bool:
+    """Надсилає звіт адмінам і дякує байєру."""
+
+    state = report_states.pop(user.id, None)
+
+    if not state or state.get("stage") != "comment":
+        return False
+
+    name = (
+        f"@{user.username}"
+        if user.username
+        else user.full_name
+    )
+
+    lines = [
+        "✅ <b>Крео, що конвертить</b>",
+        "",
+        f"👤 {html.escape(name)} (<code>{user.id}</code>)",
+    ]
+
+    if state.get("file_name"):
+        lines.append(
+            f"📎 <code>{html.escape(state['file_name'])}</code>"
+        )
+
+    if comment:
+        lines.append(f"💬 {html.escape(comment)}")
+
+    caption = "\n".join(lines)
+
+    delivered = 0
+
+    for admin_id in ADMIN_USERS:
+        try:
+            await send_broadcast_item(
+                admin_id,
+                state["kind"],
+                state["file_id"],
+                caption,
+                parse_mode=ParseMode.HTML,
+            )
+            delivered += 1
+
+        except Exception as e:
+            print(
+                f"Report delivery error for {admin_id}: {e}"
+            )
+
+        await asyncio.sleep(0.05)
+
+    if delivered:
+        await bot.send_message(
+            chat_id=user.id,
+            text=(
+                "✅ <b>Дякую!</b> Звіт надіслано.\n\n"
+                "Щоб додати ще одне крео, натисни кнопку знову."
+            ),
+            reply_markup=main_menu_keyboard(),
+        )
+    else:
+        await bot.send_message(
+            chat_id=user.id,
+            text=(
+                "❌ Не вдалося надіслати звіт. "
+                "Спробуй ще раз трохи пізніше."
+            ),
+            reply_markup=main_menu_keyboard(),
+        )
+
+    return bool(delivered)
+
+
+@dp.message(F.text == REPORT_BUTTON_TEXT)
+async def report_start(message: Message):
+
+    uid = message.from_user.id
+
+    if not is_allowed(uid):
+        await access_denied(message)
+        return
+
+    if not ADMIN_USERS:
+        await message.answer(
+            "❌ Зараз не можна надіслати звіт: "
+            "не налаштований отримувач."
+        )
+        return
+
+    report_states[uid] = {
+        "stage": "file",
+        "ts": time.time(),
+    }
+
+    await message.answer(
+        "📤 <b>Крео, що конвертить</b>\n\n"
+        "Надішли <b>одне</b> крео (відео або фото) — "
+        "воно піде адміністратору.\n"
+        "Після цього можна буде додати коментар "
+        "(гео, оффер, результат), а можна пропустити.",
+        reply_markup=report_cancel_keyboard(),
+    )
+
+
+async def waiting_report_file(message: Message) -> bool:
+    if not message.from_user:
+        return False
+
+    state = get_report_state(message.from_user.id)
+
+    return bool(state and state["stage"] == "file")
+
+
+async def waiting_report_comment(message: Message) -> bool:
+    if not message.from_user:
+        return False
+
+    state = get_report_state(message.from_user.id)
+
+    return bool(state and state["stage"] == "comment")
+
+
+# Реєструється ДО on_media, тому під час звіту файл
+# не потрапляє в унікалізацію.
+@dp.message(
+    F.video | F.photo | F.document | F.animation,
+    waiting_report_file,
+)
+async def report_got_file(message: Message):
+
+    uid = message.from_user.id
+
+    if not is_allowed(uid):
+        await access_denied(message)
+        return
+
+    file_name = None
+
+    if message.document:
+
+        mime = (message.document.mime_type or "").lower()
+
+        if not (
+            mime.startswith("video/")
+            or mime.startswith("image/")
+        ):
+            await message.answer(
+                "❌ Підтримуються тільки відео та зображення.",
+                reply_markup=report_cancel_keyboard(),
+            )
+            return
+
+        file_name = message.document.file_name
+
+    elif message.video:
+        file_name = message.video.file_name
+
+    elif message.animation:
+        file_name = message.animation.file_name
+
+    kind, file_id = extract_broadcast_media(message)
+
+    if not kind:
+        return
+
+    state = report_states[uid]
+
+    state.update(
+        stage="comment",
+        kind=kind,
+        file_id=file_id,
+        file_name=file_name,
+        ts=time.time(),
+    )
+
+    await message.answer(
+        "✅ <b>Крео отримано.</b>\n\n"
+        "Напиши коментар (гео, оффер, результат) "
+        "або натисни «Пропустити».",
+        reply_markup=report_comment_keyboard(),
+    )
+
+
+@dp.message(F.text, waiting_report_comment)
+async def report_got_comment(message: Message):
+
+    comment = (message.text or "").strip()[:500]
+
+    await finish_report(message.from_user, comment)
+
+
+@dp.callback_query(F.data == "rep|skip")
+async def report_skip(callback: CallbackQuery):
+
+    state = get_report_state(callback.from_user.id)
+
+    if not state or state["stage"] != "comment":
+        await callback.answer(
+            "Ця дія вже неактуальна.",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer()
+
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=None
+        )
+    except Exception:
+        pass
+
+    await finish_report(callback.from_user, "")
+
+
+@dp.callback_query(F.data == "rep|cancel")
+async def report_cancel(callback: CallbackQuery):
+
+    if not report_states.pop(callback.from_user.id, None):
+        await callback.answer(
+            "Ця дія вже неактуальна.",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer()
+
+    try:
+        await callback.message.edit_text(
+            "✖️ Звіт скасовано."
+        )
+    except Exception:
+        pass
+
+
+# =========================================================
+# VIDEO BATCH: СВОЄ ПОДОВЖЕННЯ (ВВІД СЕКУНД ВРУЧНУ)
+# =========================================================
+
+CUSTOM_EXTEND_MIN = 1
+CUSTOM_EXTEND_MAX = 600
+
+CUSTOM_EXTEND_MODE_NAMES = {
+    "metadata": "⚡ Швидкий режим",
+    "noise": "🎞 Легка зміна відео",
+    "preview": "🖼 Метадані + прев’ю",
+}
+
+
+def custom_extend_back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="↩️ Назад",
+                    callback_data="batch_vc|back",
+                )
+            ],
+        ]
+    )
+
+
+def custom_extend_prompt_text(batch: dict) -> str:
+    return (
+        "✏️ <b>Своє подовження</b>\n\n"
+        f"📦 Відео в пачці: <b>{batch['total_received']}</b>\n"
+        f"Режим: <b>{CUSTOM_EXTEND_MODE_NAMES[batch['mode']]}</b>\n\n"
+        "Напиши кількість секунд повідомленням, "
+        f"від {CUSTOM_EXTEND_MIN} до {CUSTOM_EXTEND_MAX}.\n"
+        "Наприклад: <code>54</code>\n\n"
+        "Подовження й countdown буде таким самим, як у +30/+60, "
+        "але на твій час. Застосується <b>до всієї пачки</b>."
+    )
+
+
+@dp.callback_query(F.data == "batch_vc|custom")
+async def ask_custom_extension(
+    callback: CallbackQuery
+):
+
+    uid = callback.from_user.id
+
+    if not is_allowed(uid):
+        await callback.answer(
+            "Доступ обмежений.",
+            show_alert=True,
+        )
+        return
+
+    batch = video_batches.get(uid)
+
+    if not batch:
+        await callback.answer(
+            "Пачка вже завершена або не знайдена.",
+            show_alert=True,
+        )
+        return
+
+    if batch.get("state") != "choosing_extension":
+        await callback.answer(
+            "Подовження вже вибрано.",
+            show_alert=True,
+        )
+        return
+
+    batch["state"] = "awaiting_custom_seconds"
+
+    await callback.answer()
+
+    await callback.message.edit_text(
+        custom_extend_prompt_text(batch),
+        reply_markup=custom_extend_back_keyboard(),
+    )
+
+
+@dp.callback_query(F.data == "batch_vc|back")
+async def custom_extension_back(
+    callback: CallbackQuery
+):
+
+    uid = callback.from_user.id
+
+    if not is_allowed(uid):
+        await callback.answer(
+            "Доступ обмежений.",
+            show_alert=True,
+        )
+        return
+
+    batch = video_batches.get(uid)
+
+    if (
+        not batch
+        or batch.get("state") != "awaiting_custom_seconds"
+    ):
+        await callback.answer(
+            "Ця дія вже недоступна.",
+            show_alert=True,
+        )
+        return
+
+    batch["state"] = "choosing_extension"
+
+    await callback.answer()
+
+    await callback.message.edit_text(
+        f"✅ Для всієї пачки обрано:\n"
+        f"<b>{CUSTOM_EXTEND_MODE_NAMES[batch['mode']]}</b>\n\n"
+        "Тепер обери подовження.\n"
+        "Це налаштування також застосовується "
+        "<b>до всієї пачки</b>.\n\n"
+        "При подовженні останній кадр "
+        "сильно розмивається, поверх по центру йде "
+        "countdown на чорній підкладці, а доданий "
+        "відрізок залишається у тиші.",
+        reply_markup=batch_extension_keyboard(),
+    )
+
+
+async def waiting_custom_seconds(message: Message) -> bool:
+    """Фільтр: користувач зараз має написати свої секунди."""
+
+    if not message.from_user:
+        return False
+
+    batch = video_batches.get(message.from_user.id)
+
+    return bool(
+        batch
+        and batch.get("state") == "awaiting_custom_seconds"
+    )
+
+
+@dp.message(F.text, waiting_custom_seconds)
+async def on_custom_seconds(message: Message):
+
+    uid = message.from_user.id
+
+    if not is_allowed(uid):
+        await access_denied(message)
+        return
+
+    batch = video_batches.get(uid)
+
+    if (
+        not batch
+        or batch.get("state") != "awaiting_custom_seconds"
+    ):
+        return
+
+    # Приймаємо "54", "54с", "54 сек", "54s".
+    match = re.fullmatch(
+        r"\s*(\d{1,4})\s*(?:с|сек|s|sec)?\.?\s*",
+        message.text or "",
+        flags=re.IGNORECASE,
+    )
+
+    seconds = int(match.group(1)) if match else None
+
+    if (
+        seconds is None
+        or not (CUSTOM_EXTEND_MIN <= seconds <= CUSTOM_EXTEND_MAX)
+    ):
+        await message.answer(
+            "❌ Напиши число секунд від "
+            f"{CUSTOM_EXTEND_MIN} до {CUSTOM_EXTEND_MAX}.\n"
+            "Наприклад: <code>54</code>",
+            reply_markup=custom_extend_back_keyboard(),
+        )
+        return
+
+    batch["extend_seconds"] = seconds
+    batch["state"] = "processing"
+
+    processing_users.add(uid)
+
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    text = (
+        "⏳ <b>Починаю обробку пачки</b>\n\n"
+        f"Режим: <b>{CUSTOM_EXTEND_MODE_NAMES[batch['mode']]}</b>\n"
+        f"Подовження: <b>+{seconds} сек</b>\n"
+        f"📦 Відео: <b>{batch['total_received']}</b>\n\n"
+        "Файли будуть оброблятися по черзі."
+    )
+
+    try:
+        await bot.edit_message_text(
+            chat_id=batch["chat_id"],
+            message_id=batch["settings_message_id"],
+            text=text,
+        )
+    except Exception:
+        await message.answer(text)
+
+    asyncio.create_task(
+        process_video_batch(uid)
     )
 
 
@@ -1615,6 +2131,15 @@ async def on_media(message: Message):
                 )
 
                 keyboard = batch_extension_keyboard()
+
+            elif state == "awaiting_custom_seconds":
+
+                batch_text = (
+                    "✅ <b>Відео додано в пачку.</b>\n\n"
+                    + custom_extend_prompt_text(batch)
+                )
+
+                keyboard = custom_extend_back_keyboard()
 
             else:
 
